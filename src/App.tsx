@@ -3,7 +3,7 @@
 // 数据：BTC/ETH Coinbase实时，美股带时间戳；画线/自选/状态存空间，Muse可读。
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { X } from "lucide-react";
+import { RefreshCw, X } from "lucide-react";
 import { ChartWidget, registerWidgetLocale } from "@tradecanvas/chart/widget";
 import { zh as ZH_MESSAGES } from "@tradecanvas/chart/widget/locales";
 import type {
@@ -94,20 +94,63 @@ const NAMES: Record<string, string> = {
   GLD: "黄金 ETF",
 };
 
-// 支撑压力标注（2026-12-22 晚研究记录）
-const SR_LEVELS: Record<string, { price: number; label: string; color: string }[]> = {
-  "BTC-USD": [
-    { price: 55000, label: "证伪线 55,000", color: "#f23645" },
-    { price: 48700, label: "压力 48,700", color: "#f23645" },
-    { price: 44000, label: "支撑 44,000", color: "#089981" },
-    { price: 40800, label: "弱低点 40,800", color: "#089981" },
-  ],
-  "ETH-USD": [
-    { price: 1565, label: "压力 1,565", color: "#f23645" },
-    { price: 1500, label: "压力 1,500", color: "#f23645" },
-    { price: 1450, label: "支撑 1,450", color: "#089981" },
-  ],
-};
+// Muse 的判断与关键位：服务端存最新一份（Muse 每小时研究后写回），
+// 客户端轮询读取，标注状态按实时价现算——不再是写死的静态文字。
+type LevelKind = "resistance" | "support" | "falsify" | "target";
+interface JudgmentLevel {
+  symbol: string;
+  price: number;
+  label: string;
+  kind: LevelKind;
+}
+interface Judgment {
+  headline: string;
+  mainView: string;
+  scenarios: string;
+  falsification: string;
+  shortTerm: string;
+  levels: JudgmentLevel[];
+  updatedAt: string;
+  source: string;
+}
+
+const fmtPrice = (p: number) =>
+  p >= 1000
+    ? Math.round(p).toLocaleString("en-US")
+    : p.toLocaleString("en-US", { maximumFractionDigits: p >= 10 ? 2 : 4 });
+
+interface LevelStatus {
+  text: string;
+  color: string;
+  crossed: boolean;
+  distPct: number | null;
+}
+
+function levelStatus(level: JudgmentLevel, price: number | null | undefined): LevelStatus {
+  const base = level.kind === "support" ? "#089981" : "#f23645";
+  if (price == null || !Number.isFinite(price) || price <= 0) {
+    return { text: "等现价", color: base, crossed: false, distPct: null };
+  }
+  const distPct = ((level.price - price) / price) * 100;
+  const distText = `距现价 ${distPct >= 0 ? "+" : ""}${distPct.toFixed(1)}%`;
+  if (level.kind === "support" && price <= level.price) {
+    return { text: "已跌破", color: "#f23645", crossed: true, distPct };
+  }
+  if (level.kind !== "support" && price >= level.price) {
+    return {
+      text: level.kind === "falsify" ? "已触及·看周线收盘" : "已突破",
+      color: level.kind === "falsify" ? "#f7b924" : "#089981",
+      crossed: true,
+      distPct,
+    };
+  }
+  return {
+    text: distText,
+    color: Math.abs(distPct) <= 1 ? "#f7b924" : base,
+    crossed: false,
+    distPct,
+  };
+}
 
 const isCrypto = (s: string) => s.includes("-");
 const PRECISION: Record<string, number> = {
@@ -131,8 +174,14 @@ const symbolInfo = (symbol: string): SymbolInfo => ({
   timeZone: isCrypto(symbol) ? "Asia/Shanghai" : "America/New_York",
 });
 
-// ---- shared live price store (for saveState) ----
+// ---- shared live price store (for saveState + judgment panel) ----
 const lastPrices = new Map<string, number>();
+const priceListeners = new Set<(symbol: string, price: number) => void>();
+function notePrice(symbol: string, price: number) {
+  if (!Number.isFinite(price)) return;
+  lastPrices.set(symbol, price);
+  for (const fn of priceListeners) fn(symbol, price);
+}
 
 // ---- data feed backed by our server actions ----
 const barsCache = new Map<string, OHLCBar[]>();
@@ -154,7 +203,7 @@ async function fetchBars(symbol: string, tf: OurTf): Promise<OHLCBar[]> {
     if (oldest) barsCache.delete(oldest);
   }
   const last = bars[bars.length - 1];
-  if (last) lastPrices.set(symbol, last.close);
+  if (last) notePrice(symbol, last.close);
   return bars;
 }
 
@@ -200,7 +249,7 @@ const feed: DataFeed = {
 
     const applyPrice = (price: number) => {
       if (closed || !Number.isFinite(price)) return;
-      lastPrices.set(symbol, price);
+      notePrice(symbol, price);
       const start = bucketStart(Date.now(), tf);
       const cached = barsCache.get(`${symbol}|${tf}`);
       const lastCached = cached?.[cached.length - 1];
@@ -308,7 +357,7 @@ const feed: DataFeed = {
         const out: Quote[] = quotes
           .filter((q) => q.price != null)
           .map((q) => {
-            lastPrices.set(q.symbol, q.price!);
+            notePrice(q.symbol, q.price!);
             const prevClose =
               q.changePercent != null && q.changePercent !== -100
                 ? q.price! / (1 + q.changePercent / 100)
@@ -361,7 +410,7 @@ const feed: DataFeed = {
             };
             if (d.type === "ticker" && d.product_id && d.price) {
               const last = Number(d.price);
-              lastPrices.set(d.product_id, last);
+              notePrice(d.product_id, last);
               const open24 = d.open_24h ? Number(d.open_24h) : null;
               onQuotes([
                 {
@@ -444,9 +493,9 @@ interface SavedSettings {
   judgment?: boolean;
 }
 
-const SR_LABELS = new Set(
-  Object.values(SR_LEVELS).flatMap((levels) => levels.map((l) => l.label)),
-);
+// names of the judgment lines currently on the chart (for stripping
+// them out of saved chart state; they are redrawn from the judgment)
+const srLabels = new Set<string>();
 
 /** Remove our locked support/resistance lines from a saved chart state. */
 function stripSrDrawings(json: string): string {
@@ -469,7 +518,7 @@ function stripSrDrawings(json: string): string {
                 locked?: boolean;
               };
               if (d.meta?.sr) return false;
-              if (d.type === "horizontalLine" && d.locked && d.name && SR_LABELS.has(d.name))
+              if (d.type === "horizontalLine" && d.locked && d.name && srLabels.has(d.name))
                 return false;
               return true;
             })
@@ -504,11 +553,56 @@ export function App() {
   const [judgmentOpen, setJudgmentOpen] = useState(false);
   const judgmentRef = useRef(false);
   const [ready, setReady] = useState(false);
+  const judgmentDataRef = useRef<Judgment | null>(null);
+  const srIdsRef = useRef<string[]>([]);
+  const srKeyRef = useRef("");
+  const [livePrices, setLivePrices] = useState<Record<string, number>>({});
+  const [refreshMsg, setRefreshMsg] = useState<string | null>(null);
+  const [refreshingSince, setRefreshingSince] = useState<string | null>(null);
 
   const watchQuery = useQuery({
     queryKey: ["watchlist"],
     queryFn: () => api.getWatchlist({}),
   });
+
+  // Muse's latest judgment: polled so a new hourly research write-back
+  // shows up in the open space without a reload.
+  const judgmentQuery = useQuery({
+    queryKey: ["judgment"],
+    queryFn: () => api.getJudgment({}),
+    refetchInterval: 20_000,
+  });
+  const judgment = judgmentQuery.data?.judgment ?? null;
+
+  const quotesQuery = useQuery({
+    queryKey: ["judgment-quotes"],
+    queryFn: () => api.getQuotes({ symbols: ["BTC-USD", "ETH-USD"] }),
+    refetchInterval: 10_000,
+  });
+
+  // ticking prices from the chart feed (Coinbase WS) into React state,
+  // throttled so the panel/annotations update ~1x/sec at most
+  useEffect(() => {
+    let pending: Record<string, number> = {};
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+      timer = null;
+      const batch = pending;
+      pending = {};
+      setLivePrices((prev) => ({ ...prev, ...batch }));
+    };
+    const listener = (symbol: string, price: number) => {
+      if (symbol !== "BTC-USD" && symbol !== "ETH-USD" && symbol !== symbolRef.current)
+        return;
+      pending[symbol] = price;
+      if (!timer) timer = setTimeout(flush, 800);
+    };
+    priceListeners.add(listener);
+    return () => {
+      priceListeners.delete(listener);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
 
   const saveDrawings = (symbol: string) => {
     const chart = chartRef.current;
@@ -526,32 +620,89 @@ export function App() {
     }, 700);
   };
 
+  // Judgment key levels as locked lines on the chart, labelled with
+  // their live status vs the current price. Redrawn whenever the
+  // judgment changes or a level's status/distance bucket changes.
+  const drawSrLines = (symbol: string) => {
+    const chart = chartRef.current;
+    const data = judgmentDataRef.current;
+    if (!chart || !data) return;
+    for (const id of srIdsRef.current) {
+      try {
+        chart.setDrawingsLocked([id], false);
+        chart.removeDrawing(id);
+      } catch {
+        /* already gone */
+      }
+    }
+    srIdsRef.current = [];
+    const price = lastPrices.get(symbol);
+    const levels = data.levels
+      .filter((l) => l.symbol === symbol)
+      .sort((a, b) => b.price - a.price);
+    let prevPrice: number | null = null;
+    let stagger = false;
+    for (const lvl of levels) {
+      const st = levelStatus(lvl, price);
+      const name = `${lvl.label} ${fmtPrice(lvl.price)}`;
+      srLabels.add(name);
+      // neighbouring levels (e.g. 47,478 / 47,077) would overprint each
+      // other's labels: alternate the text above/below the line
+      stagger =
+        prevPrice != null && Math.abs(prevPrice - lvl.price) / lvl.price < 0.015
+          ? !stagger
+          : false;
+      prevPrice = lvl.price;
+      const id = chart.addDrawing({
+        type: "horizontalLine",
+        anchors: [{ time: Date.now(), price: lvl.price }],
+        style: {
+          color: st.color,
+          lineStyle: "dashed",
+          text: `${name} · ${st.text}`,
+          textAlign: "right",
+          textVAlign: stagger ? "top" : "bottom",
+          textColor: st.color,
+        } as never,
+        locked: true,
+        name,
+        meta: { sr: true },
+      });
+      if (id) srIdsRef.current.push(id);
+    }
+    srKeyRef.current = srStatusKey(symbol);
+  };
+
+  const srStatusKey = (symbol: string): string => {
+    const data = judgmentDataRef.current;
+    if (!data) return "";
+    const price = lastPrices.get(symbol);
+    return (
+      data.updatedAt +
+      "|" +
+      data.levels
+        .filter((l) => l.symbol === symbol)
+        .map((l) => levelStatus(l, price).text)
+        .join("|")
+    );
+  };
+
   const loadDrawings = async (symbol: string) => {
     const chart = chartRef.current;
     if (!chart) return;
     loadingDrawingsRef.current = true;
     try {
-      const { drawings } = await api.getDrawings({ symbol });
+      const [{ drawings }, j] = await Promise.all([
+        api.getDrawings({ symbol }),
+        judgmentDataRef.current
+          ? Promise.resolve(null)
+          : api.getJudgment({}).catch(() => null),
+      ]);
+      if (j?.judgment) judgmentDataRef.current = j.judgment;
       if (symbolRef.current !== symbol) return; // user already switched away
+      srIdsRef.current = [];
       chart.setDrawings(normalizeDrawings(drawings));
-      // support/resistance levels as locked lines (not saved back)
-      for (const lvl of SR_LEVELS[symbol] ?? []) {
-        chart.addDrawing({
-          type: "horizontalLine",
-          anchors: [{ time: Date.now(), price: lvl.price }],
-          style: {
-            color: lvl.color,
-            lineStyle: "dashed",
-            text: lvl.label,
-            textAlign: "right",
-            textVAlign: "bottom",
-            textColor: lvl.color,
-          } as never,
-          locked: true,
-          name: lvl.label,
-          meta: { sr: true },
-        });
-      }
+      drawSrLines(symbol);
     } catch {
       /* drawings stay empty; chart still works */
     } finally {
@@ -560,6 +711,29 @@ export function App() {
       }, 300);
     }
   };
+
+  // new judgment from Muse -> panel + chart lines update in place
+  useEffect(() => {
+    if (!judgment) return;
+    const changed = judgmentDataRef.current?.updatedAt !== judgment.updatedAt;
+    judgmentDataRef.current = judgment;
+    if (changed && chartRef.current) drawSrLines(symbolRef.current);
+    if (refreshingSince && judgment.updatedAt !== refreshingSince) {
+      setRefreshingSince(null);
+      setRefreshMsg("判断已更新到最新研究。");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [judgment]);
+
+  // price moved -> refresh line labels only when a status/distance
+  // bucket actually changed (crossed a level, or distance moved 0.1%)
+  useEffect(() => {
+    if (!chartRef.current || !judgmentDataRef.current) return;
+    if (srStatusKey(symbolRef.current) !== srKeyRef.current) {
+      drawSrLines(symbolRef.current);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [livePrices]);
 
   const saveState = () => {
     api
@@ -792,6 +966,43 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [watchQuery.data, watchQuery.isError]);
 
+  const quoteOf = (symbol: string) =>
+    quotesQuery.data?.quotes.find((q) => q.symbol === symbol);
+  const priceOf = (symbol: string) =>
+    livePrices[symbol] ?? quoteOf(symbol)?.price ?? lastPrices.get(symbol) ?? null;
+  const judgmentAt = judgment ? new Date(judgment.updatedAt) : null;
+  const judgmentAgeMin = judgmentAt
+    ? Math.max(0, Math.round((Date.now() - judgmentAt.getTime()) / 60_000))
+    : null;
+  const judgmentStale = judgmentAgeMin != null && judgmentAgeMin > 120;
+  const fmtAt = (d: Date) =>
+    d.toLocaleString("zh-CN", {
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  const ageText =
+    judgmentAgeMin == null
+      ? ""
+      : judgmentAgeMin < 1
+        ? "刚刚更新"
+        : judgmentAgeMin < 60
+          ? `${judgmentAgeMin} 分钟前更新`
+          : `${Math.floor(judgmentAgeMin / 60)} 小时${judgmentAgeMin % 60 ? ` ${judgmentAgeMin % 60} 分` : ""}前更新`;
+
+  const onRefreshJudgment = async () => {
+    setRefreshMsg(null);
+    try {
+      const res = await api.refreshJudgment({});
+      setRefreshMsg(res.message);
+      if (res.ok) setRefreshingSince(judgment?.updatedAt ?? "");
+    } catch (e) {
+      setRefreshMsg(e instanceof Error ? e.message : "刷新失败，稍后再试。");
+    }
+  };
+
   return (
     <div className="flex h-dvh flex-col bg-[#131722] text-[#d1d4dc]">
       <header className="flex h-10 shrink-0 items-center gap-2 border-b border-[#2a2e39] bg-[#1e222d] px-3 pt-safe">
@@ -809,9 +1020,15 @@ export function App() {
               setJudgmentOpen(next);
               scheduleSaveSettings();
             }}
-            className={`rounded px-2.5 py-1.5 text-[13px] hover:bg-[#2a2e39] ${judgmentOpen ? "bg-[#363a45] text-white" : ""}`}
+            className={`flex items-center gap-1.5 rounded px-2.5 py-1.5 text-[13px] hover:bg-[#2a2e39] ${judgmentOpen ? "bg-[#363a45] text-white" : ""}`}
           >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${judgmentStale ? "bg-[#f7b924]" : "bg-[#089981]"}`}
+            />
             我的判断
+            {judgmentAt && (
+              <span className="text-[11px] text-[#787b86]">{fmtAt(judgmentAt)}</span>
+            )}
           </button>
         </div>
       </header>
@@ -828,8 +1045,16 @@ export function App() {
           <aside className="absolute inset-y-0 right-0 z-40 w-80 max-w-[92vw] overflow-y-auto border-l border-[#2a2e39] bg-[#1e222d] px-4 py-3 text-[13px] leading-relaxed shadow-2xl">
             <div className="mb-1 flex items-center justify-between">
               <span className="font-semibold">我的判断</span>
-              <span className="flex items-center gap-2 text-[11px] text-[#787b86]">
-                2026-12-22 晚记录
+              <span className="flex items-center gap-1 text-[11px] text-[#787b86]">
+                <button
+                  type="button"
+                  aria-label="刷新判断"
+                  onClick={() => void onRefreshJudgment()}
+                  className="flex items-center gap-1 rounded px-1.5 py-1 hover:bg-[#2a2e39] hover:text-white"
+                >
+                  <RefreshCw size={12} className={refreshingSince ? "animate-spin" : ""} />
+                  刷新
+                </button>
                 <button
                   type="button"
                   aria-label="关闭判断面板"
@@ -844,25 +1069,101 @@ export function App() {
                 </button>
               </span>
             </div>
-            <p>
-              <b className="text-[#f7b924]">主判断 55%</b>：BTC 再扎一针{" "}
-              <b>36,000–40,000</b> 才见底，磨底到 2027 年上半年，5–7 月站回
-              55,000–60,000 确认底部。
-            </p>
-            <p className="mt-1.5 text-[#b2b5be]">
-              25%：40,800 就是底直接 V 上去。20%：跌穿 32,000 去 25,000。
-            </p>
-            <p className="mt-1.5">
-              <b>证伪条件</b>：周线收盘站上 55,000 → 主判断错；收盘跌破
-              36,000 → 往 25,000 看。
-            </p>
-            <p className="mt-1.5 text-[#b2b5be]">
-              短期：44,000 守不住先扫 41,200–42,500 清算带；守住反弹看
-              47,500–48,700 压力。ETH 弱于 BTC，支撑 1,450，压力 1,500–1,565。
-            </p>
+
+            {!judgment && (
+              <p className="text-[#787b86]">
+                {judgmentQuery.isError
+                  ? "判断读取失败，稍后自动重试。"
+                  : "正在读取 Muse 最新判断…"}
+              </p>
+            )}
+
+            {judgment && judgmentAt && (
+              <>
+                <p className={`text-[11px] ${judgmentStale ? "text-[#f7b924]" : "text-[#787b86]"}`}>
+                  {judgment.source} · {fmtAt(judgmentAt)} · {ageText}
+                  {judgmentStale ? "，已超过 2 小时，静态版快照不会自动更新" : "，静态版快照不会自动更新，更新需重新导出"}
+                </p>
+                {refreshMsg && <p className="mt-1 text-[12px] text-[#b2b5be]">{refreshMsg}</p>}
+
+                <div className="mt-2 flex gap-4 border-y border-[#2a2e39] py-2">
+                  {(["BTC-USD", "ETH-USD"] as const).map((symbol) => {
+                    const price = priceOf(symbol);
+                    const chg = quoteOf(symbol)?.changePercent;
+                    return (
+                      <div key={symbol}>
+                        <div className="text-[11px] text-[#787b86]">
+                          {symbol.replace("-USD", "")} 现价
+                        </div>
+                        <div className="text-[15px] font-semibold tabular-nums">
+                          {price != null ? fmtPrice(price) : "—"}
+                          {chg != null && (
+                            <span
+                              className={`ml-1.5 text-[12px] ${chg >= 0 ? "text-[#089981]" : "text-[#f23645]"}`}
+                            >
+                              {chg >= 0 ? "+" : ""}
+                              {chg.toFixed(2)}%
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <p className="mt-2 font-semibold text-[#f7b924]">{judgment.headline}</p>
+                <p className="mt-1.5">{judgment.mainView}</p>
+                {judgment.scenarios && (
+                  <p className="mt-1.5 text-[#b2b5be]">{judgment.scenarios}</p>
+                )}
+                {judgment.falsification && <p className="mt-1.5">{judgment.falsification}</p>}
+                {judgment.shortTerm && (
+                  <p className="mt-1.5 text-[#b2b5be]">{judgment.shortTerm}</p>
+                )}
+
+                <div className="mt-3 border-t border-[#2a2e39] pt-2">
+                  <div className="mb-1 text-[11px] text-[#787b86]">
+                    关键位 · 状态随现价实时变
+                  </div>
+                  {["BTC-USD", "ETH-USD"].map((symbol) => {
+                    const levels = judgment.levels
+                      .filter((l) => l.symbol === symbol)
+                      .sort((a, b) => b.price - a.price);
+                    if (!levels.length) return null;
+                    const price = priceOf(symbol);
+                    return (
+                      <div key={symbol} className="mb-1.5">
+                        <div className="text-[11px] font-semibold text-[#787b86]">
+                          {symbol.replace("-USD", "")}
+                        </div>
+                        {levels.map((lvl) => {
+                          const st = levelStatus(lvl, price);
+                          return (
+                            <div
+                              key={`${symbol}-${lvl.price}-${lvl.label}`}
+                              className="flex items-center justify-between py-0.5"
+                            >
+                              <span>
+                                <span style={{ color: st.color }}>—</span> {lvl.label}{" "}
+                                <span className="tabular-nums">{fmtPrice(lvl.price)}</span>
+                              </span>
+                              <span
+                                className="rounded px-1.5 py-0.5 text-[11px] tabular-nums"
+                                style={{ color: st.color, background: "#2a2e39" }}
+                              >
+                                {st.text}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </aside>
         )}
-
       </div>
     </div>
   );

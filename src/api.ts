@@ -2,6 +2,11 @@
 // backed by localStorage (settings/drawings/watchlist auto-save in the
 // visitor's browser) and direct public market data (Coinbase for crypto,
 // Yahoo Finance chart endpoint attempted for stocks).
+// The judgment panel reads a snapshot taken at export time (below);
+// there is no server here, so nothing writes a fresher judgment back —
+// the panel shows the snapshot time and key-level status is still
+// computed live against the ticking price. See README for the full
+// list of differences from the space version.
 type Tf = "3m" | "5m" | "15m" | "1h" | "4h" | "1d" | "1w" | "1mo";
 interface Candle {
   time: number;
@@ -326,6 +331,60 @@ async function stockQuote(symbol: string): Promise<Quote> {
 
 type WatchItem = { symbol: string; name: string; kind: "crypto" | "stock" };
 
+// ---- judgment snapshot (exported 2026-12-24, Asia/Shanghai) ----
+// In the space, Muse researches BTC/ETH hourly and writes the new
+// judgment back to the server; the panel and chart lines update from
+// it. A static page has no server and no Muse, so this is the latest
+// judgment at export time, frozen. Its updatedAt is the real research
+// time, so the panel's age display stays honest.
+interface JudgmentLevel {
+  symbol: string;
+  price: number;
+  label: string;
+  kind: "resistance" | "support" | "falsify" | "target";
+}
+interface Judgment {
+  headline: string;
+  mainView: string;
+  scenarios: string;
+  falsification: string;
+  shortTerm: string;
+  levels: JudgmentLevel[];
+  updatedAt: string;
+  source: string;
+}
+const JUDGMENT_SNAPSHOT: Judgment = {
+  headline:
+    "BTC约46,650砸到46,073后仅反抽46,635一线、ETH约1,497仍在1,500下，破位未修复、偏防守",
+  mainView:
+    "主判断55%不变（破位待日线收盘确认再上调）：BTC再扎一针36,000–40,000才见底，磨底到2027年上半年，5–7月站回55,000–60,000确认底部。12月22日放量冲49,500、日收47,976；今日（UTC）开47,973、高48,086、低46,073，现约46,650，日量约8,361仍低于昨日16,996。周线本周高49,500、低44,425，现约46,650，仍在11月30日周低40,788以来的下行结构里，无反转确认；14–15时连续放量跌破46,635/46,443并刷新日低至46,073，反抽已失败，现仅回到46,635破位线附近，日线未收前不算修复、也不算新一轮下杀完全确认。",
+  scenarios:
+    "25%：40,800就是底、直接V上去（需先收回47,444、日线收上49,500并站稳48,700才明显升概率，当前破位未修复使此情景更难）。20%：跌穿32,000去25,000。",
+  falsification:
+    "证伪条件：周线收盘站上55,000→主判断错；收盘跌破36,000→往25,000看。中间信号：日线收上49,500先下调主判断概率；日线收盘跌破46,443则上调主判断概率；日线收回47,444以上则本次破位作废、短线转修复。",
+  shortTerm:
+    "短期不追不抄、偏防守：BTC现约46,650，14时1h低46,189、收46,532、量1,199，15时再砸46,073、收46,616、量996，16时暂高46,728。46,443–46,635为破位争夺区，站稳46,869–47,013才算止跌、再看47,444与48,086–49,500；守不住46,073看45,672、再看45,000–44,425。ETH现约1,497，今日高1,548、低1,481，14时低1,484、收1,494、量10,172，15时低1,481、收1,499、量12,099；1,500仍是压力，收回1,500–1,513才算止跌、再看1,530/1,548–1,583，跌破1,481看1,455–1,444。",
+  levels: [
+    { symbol: "BTC-USD", price: 55000, label: "证伪线", kind: "falsify" },
+    { symbol: "BTC-USD", price: 49500, label: "冲高点", kind: "resistance" },
+    { symbol: "BTC-USD", price: 47444, label: "短线压力", kind: "resistance" },
+    { symbol: "BTC-USD", price: 46635, label: "破位转压力", kind: "resistance" },
+    { symbol: "BTC-USD", price: 46073, label: "今日低点", kind: "support" },
+    { symbol: "BTC-USD", price: 44425, label: "近低", kind: "support" },
+    { symbol: "BTC-USD", price: 40800, label: "弱低点", kind: "support" },
+    { symbol: "ETH-USD", price: 1583, label: "冲高点", kind: "resistance" },
+    { symbol: "ETH-USD", price: 1500, label: "破位转压力", kind: "resistance" },
+    { symbol: "ETH-USD", price: 1481, label: "今日低点", kind: "support" },
+    { symbol: "ETH-USD", price: 1444, label: "近低", kind: "support" },
+  ],
+  updatedAt: "2026-12-23T16:17:06.307Z",
+  source: "Muse 研究 · 静态版快照（导出时）",
+};
+
+function readJudgment(): Judgment {
+  return store.get<Judgment>("judgment", JUDGMENT_SNAPSHOT);
+}
+
 function readWatchlist(): WatchItem[] {
   const seeded = store.get<boolean>("watchlistSeeded", false);
   const items = store.get<WatchItem[]>("watchlist", []);
@@ -464,6 +523,32 @@ export const api = {
       updatedAt: s?.updatedAt ?? null,
       watchlist: readWatchlist(),
       drawings: s?.symbol ? store.get<unknown[]>(`drawings:${s.symbol}`, []) : [],
+      judgment: readJudgment(),
+    };
+  },
+
+  async getJudgment() {
+    return { judgment: readJudgment() };
+  },
+
+  async saveJudgment(args: Omit<Judgment, "updatedAt" | "source">) {
+    const judgment: Judgment = {
+      ...args,
+      levels: args.levels.map((l) => ({ ...l, symbol: l.symbol.toUpperCase() })),
+      updatedAt: new Date().toISOString(),
+      source: "本地保存（静态版）",
+    };
+    store.set("judgment", judgment);
+    return { ok: true as const, judgment };
+  },
+
+  async refreshJudgment() {
+    // No server, no Muse research to trigger. Say so in the panel
+    // instead of pretending a refresh is coming.
+    return {
+      ok: false,
+      message:
+        "静态版没有服务端，无法触发 Muse 重新研究；判断是导出时的快照（看上方更新时间），关键位状态仍按实时价现算。",
     };
   },
 
